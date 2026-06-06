@@ -100,3 +100,34 @@ Toggles for HTF POIs, sweep lines, CHoCH/BOS markers, and entry signals.
 ## Disclaimer
 
 This is research/educational code. Backtest results do **not** guarantee future performance. Always paper-trade before risking capital, and verify the strategy on the symbols and timeframes you actually trade.
+
+---
+
+## Backtest
+
+A Python port of the strategy is included for offline multi-instrument backtesting:
+
+- Engine: [`backtest/aplus_backtest.py`](backtest/aplus_backtest.py)
+- Latest results: [`backtest/RESULTS.md`](backtest/RESULTS.md)
+
+Most recent run (1h chart / 4h HTF, 2-year window):
+
+| Symbol | Trades | Win % | Return % | PF |
+|---|---:|---:|---:|---:|
+| EURUSD=X | 24 | 45.8 | +1.50 | 1.16 |
+| GBPUSD=X | 15 | 53.3 | +3.26 | 1.46 |
+| JPY=X    | 15 | 20.0 | -5.57 | 0.43 |
+| BTC-USD  | 15 | 33.3 | -4.72 | 0.47 |
+| ETH-USD  | 15 | 53.3 | +7.81 | 2.24 |
+| GC=F     | 12 | 41.7 | -3.29 | 0.52 |
+| **Aggregate** | **96** | **41.7** | — | **0.98** |
+
+The mechanical port comes in roughly break-even. See `backtest/RESULTS.md` for the full distribution, exit-reason breakdown, and caveats.
+
+To reproduce:
+
+```bash
+python -m venv .venv
+.venv/bin/pip install pandas numpy yfinance
+.venv/bin/python backtest/aplus_backtest.py
+```
