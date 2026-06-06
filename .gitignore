@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+backtest/last_run.log
+backtest/experiments.log
+backtest/_data_cache/
