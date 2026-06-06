@@ -1,0 +1,442 @@
+//@version=6
+// =============================================================================
+//  A+ ADVANCED LIQUIDITY STRATEGY
+//  -----------------------------------------------------------------------------
+//  Framework: HTF identifies engineered liquidity sweeps that transition price
+//  from EFFICIENT zones (consolidation / Order Blocks) into INEFFICIENT zones
+//  (Fair Value Gaps / momentum legs). LTF confirms entry with fractal CHoCH +
+//  engulfing candle inside London / New York session windows.
+//
+//  Pipeline:
+//    1. HTF: detect CHoCH then BOS in the new direction  -> "A-Type" structure
+//    2. HTF: capture POI = last opposite-color candle before the BOS impulse
+//    3. HTF: track engineered liquidity = micro pivot formed AFTER the BOS
+//    4. Wait for price to SWEEP that engineered level AND tap the POI
+//    5. Session filter -> only London / New York; block Asia
+//    6. LTF: fractal CHoCH against the sweep
+//    7. LTF: engulfing candle moving away from zone -> ENTRY
+//    8. Risk: SL beyond swept extreme + ATR buffer, TP at user R-multiple,
+//             BE shift at 1R, partial at 2R, chandelier trail on the runner
+// =============================================================================
+
+strategy(title              = "A+ Advanced Liquidity Strategy",
+         shorttitle         = "A+ LIQ",
+         overlay            = true,
+         initial_capital    = 10000,
+         default_qty_type   = strategy.percent_of_equity,
+         default_qty_value  = 2,
+         pyramiding         = 0,
+         calc_on_every_tick = false,
+         process_orders_on_close = true,
+         max_boxes_count    = 200,
+         max_lines_count    = 200,
+         max_labels_count   = 300)
+
+// =============================================================================
+//  1. INPUTS
+// =============================================================================
+grpHTF   = "1 - Higher Timeframe"
+htfTf    = input.timeframe("60", "HTF", group=grpHTF, tooltip="The structural timeframe used to find A-Type setups (CHoCH -> BOS -> sweep -> POI).")
+htfPivL  = input.int(5, "HTF Swing Pivot Length", minval=2, group=grpHTF)
+
+grpLTF   = "2 - Lower Timeframe (Chart)"
+ltfPivL  = input.int(2, "LTF Swing Pivot Length", minval=1, group=grpLTF)
+engBodyR = input.float(1.0, "Engulf body >= prev body x", minval=0.5, step=0.1, group=grpLTF)
+
+grpSess  = "3 - Session Filter"
+sessTz   = input.string("GMT", "Session Timezone",
+                        options=["GMT","America/New_York","Europe/London","Asia/Tokyo","exchange"],
+                        group=grpSess)
+useLond  = input.bool(true,  "Trade London",   group=grpSess)
+londSes  = input.session("0700-1000", "London Session", group=grpSess)
+useNY    = input.bool(true,  "Trade New York", group=grpSess)
+nySes    = input.session("1200-1500", "New York Session", group=grpSess)
+blockAsia= input.bool(true,  "Block Asia Signals", group=grpSess)
+asiaSes  = input.session("0000-0600", "Asia (block) Window", group=grpSess)
+
+grpRisk  = "4 - Risk Management"
+rrTarget = input.float(3.0, "Target R Multiple", minval=1.0, step=0.5, group=grpRisk)
+beAtR    = input.float(1.0, "Move SL -> BE at R", minval=0.1, step=0.1, group=grpRisk)
+partR    = input.float(2.0, "Partial Close at R", minval=0.5, step=0.5, group=grpRisk)
+partPct  = input.float(50,  "Partial Close %", minval=10, maxval=90, step=5, group=grpRisk)
+slBufATR = input.float(0.15,"SL Buffer (ATR mult)", minval=0.0, step=0.05, group=grpRisk)
+trailOn  = input.bool(true, "Trail Runner (Chandelier)", group=grpRisk)
+chandLen = input.int(22,    "Chandelier Lookback", minval=5, group=grpRisk)
+chandMul = input.float(3.0, "Chandelier ATR Mult", minval=0.5, step=0.1, group=grpRisk)
+poiExpire= input.int(50,    "POI Expiration (chart bars)", minval=5, group=grpRisk,
+                            tooltip="If POI is not mitigated within this many chart bars, cancel the setup.")
+
+grpViz   = "5 - Visuals"
+vPOI     = input.bool(true, "Show HTF POIs",    group=grpViz)
+vSweep   = input.bool(true, "Show Sweeps",      group=grpViz)
+vMS      = input.bool(true, "Show CHoCH / BOS", group=grpViz)
+vSig     = input.bool(true, "Show Entry Signals", group=grpViz)
+
+// =============================================================================
+//  2. HTF DATA FEED
+// =============================================================================
+[hH, hL, hO, hC, hT] = request.security(syminfo.tickerid, htfTf,
+                          [high, low, open, close, time],
+                          lookahead = barmerge.lookahead_off)
+
+[hPHraw, hPLraw] = request.security(syminfo.tickerid, htfTf,
+                          [ta.pivothigh(htfPivL, htfPivL),
+                           ta.pivotlow(htfPivL, htfPivL)],
+                          lookahead = barmerge.lookahead_off)
+
+newHtf = ta.change(hT) != 0
+
+// =============================================================================
+//  3. HTF STRUCTURE STATE
+// =============================================================================
+// Order-block ranges (last opposite-color HTF candle)
+var float bearOBhi = na
+var float bearOBlo = na
+var int   bearOBt  = na
+var float bullOBhi = na
+var float bullOBlo = na
+var int   bullOBt  = na
+
+// Track the last CLOSED HTF candle for OB/BOS detection
+if newHtf
+    cO = hO[1]
+    cC = hC[1]
+    cHi = hH[1]
+    cLo = hL[1]
+    cT  = hT[1]
+    if not na(cO) and not na(cC)
+        if cC < cO
+            bearOBhi := cHi
+            bearOBlo := cLo
+            bearOBt  := cT
+        else if cC > cO
+            bullOBhi := cHi
+            bullOBlo := cLo
+            bullOBt  := cT
+
+// Confirmed HTF swing highs / lows
+var float swHi = na
+var float swLo = na
+
+phNew = not na(hPHraw) and (na(hPHraw[1]) or hPHraw != hPHraw[1])
+plNew = not na(hPLraw) and (na(hPLraw[1]) or hPLraw != hPLraw[1])
+
+if phNew
+    swHi := hPHraw
+if plNew
+    swLo := hPLraw
+
+// HTF break-of-structure on the just-closed HTF bar
+htfBosUp = newHtf and not na(swHi) and not na(hC[1]) and hC[1] > swHi and (na(hC[2]) or hC[2] <= swHi)
+htfBosDn = newHtf and not na(swLo) and not na(hC[1]) and hC[1] < swLo and (na(hC[2]) or hC[2] >= swLo)
+
+// Bias + CHoCH state machine.  CHoCH = first break against current bias;
+// BOS continuing in the new direction = A-Type structure complete.
+var int  bias     = 0      // 1 bull, -1 bear, 0 unknown
+var bool chochUp  = false
+var bool chochDn  = false
+var bool aBull    = false  // A-Type long setup armed
+var bool aBear    = false  // A-Type short setup armed
+
+if htfBosUp
+    if bias == -1
+        chochUp := true
+        chochDn := false
+        bias    := 1
+    else
+        if chochUp
+            aBull := true
+            chochUp := false
+        bias := 1
+
+if htfBosDn
+    if bias == 1
+        chochDn := true
+        chochUp := false
+        bias    := -1
+    else
+        if chochDn
+            aBear := true
+            chochDn := false
+        bias := -1
+
+// =============================================================================
+//  4. POI + ENGINEERED LIQUIDITY TRACKING
+// =============================================================================
+// On A-Type confirmation, lock in the POI = last opposite-color OB
+// (demand for longs, supply for shorts). Also reset engineered-liquidity tracker.
+var float poiTop      = na
+var float poiBot      = na
+var int   poiDir      = 0       // 1 = long demand, -1 = short supply
+var int   poiBornBar  = na
+var bool  poiActive   = false
+var bool  poiMitigated= false   // POI tapped at least once by chart-TF price
+var bool  sweepDone   = false   // engineered liquidity has been swept
+var float sweepLevel  = na      // the engineered liq price level
+var float sweepExtreme= na      // wick extreme on the sweep bar (for SL anchor)
+var int   sweepBar    = na
+var box   poiBoxRef   = na
+
+// Reset & arm POI on a fresh A-Type signal
+if aBull
+    if not na(bearOBhi) and not na(bearOBlo)
+        poiTop := bearOBhi
+        poiBot := bearOBlo
+        poiDir := 1
+        poiBornBar := bar_index
+        poiActive  := true
+        poiMitigated := false
+        sweepDone    := false
+        sweepLevel   := na
+        sweepExtreme := na
+        sweepBar     := na
+        if vPOI
+            poiBoxRef := box.new(left=bar_index, top=poiTop,
+                                 right=bar_index + poiExpire, bottom=poiBot,
+                                 bgcolor=color.new(color.green, 80),
+                                 border_color=color.new(color.green, 40))
+    aBull := false  // consume
+
+if aBear
+    if not na(bullOBhi) and not na(bullOBlo)
+        poiTop := bullOBhi
+        poiBot := bullOBlo
+        poiDir := -1
+        poiBornBar := bar_index
+        poiActive  := true
+        poiMitigated := false
+        sweepDone    := false
+        sweepLevel   := na
+        sweepExtreme := na
+        sweepBar     := na
+        if vPOI
+            poiBoxRef := box.new(left=bar_index, top=poiTop,
+                                 right=bar_index + poiExpire, bottom=poiBot,
+                                 bgcolor=color.new(color.red, 80),
+                                 border_color=color.new(color.red, 40))
+    aBear := false  // consume
+
+// Track engineered liquidity = recent micro pivot opposite to bias since POI armed
+ltfPH = ta.pivothigh(ltfPivL, ltfPivL)
+ltfPL = ta.pivotlow(ltfPivL, ltfPivL)
+
+if poiActive and not sweepDone
+    if poiDir == 1 and not na(ltfPL)
+        // For longs we want the most recent micro low ABOVE the POI top — that is
+        // the engineered sell-side liquidity that should be swept into the demand.
+        if ltfPL > poiTop
+            sweepLevel := ltfPL
+    if poiDir == -1 and not na(ltfPH)
+        if ltfPH < poiBot
+            sweepLevel := ltfPH
+
+// Detect the actual sweep + POI tap on the chart TF
+if poiActive and not poiMitigated
+    if poiDir == 1
+        // Long: bar wicked into POI range
+        if low <= poiTop and low >= poiBot
+            poiMitigated := true
+            sweepExtreme := low
+            sweepBar     := bar_index
+            // engineered liq considered swept if a known sweepLevel was breached
+            if not na(sweepLevel) and low < sweepLevel
+                sweepDone := true
+            // also accept POI-internal sweep as the engineered event
+            if na(sweepLevel)
+                sweepDone := true
+    if poiDir == -1
+        if high >= poiBot and high <= poiTop
+            poiMitigated := true
+            sweepExtreme := high
+            sweepBar     := bar_index
+            if not na(sweepLevel) and high > sweepLevel
+                sweepDone := true
+            if na(sweepLevel)
+                sweepDone := true
+
+// Visualize the sweep
+if poiMitigated and sweepDone and vSweep and not na(sweepExtreme)
+    if barstate.isconfirmed and sweepBar == bar_index
+        cLine = poiDir == 1 ? color.lime : color.red
+        line.new(x1=bar_index-1, y1=sweepExtreme, x2=bar_index+5, y2=sweepExtreme,
+                 color=cLine, style=line.style_dotted, width=1)
+
+// Expire stale POIs
+if poiActive and (bar_index - poiBornBar) > poiExpire and not poiMitigated
+    poiActive := false
+    poiDir    := 0
+    poiTop    := na
+    poiBot    := na
+    if not na(poiBoxRef)
+        box.delete(poiBoxRef)
+        poiBoxRef := na
+
+// =============================================================================
+//  5. SESSION FILTER (chart TF)
+// =============================================================================
+inLond  = not na(time(timeframe.period, londSes, sessTz))
+inNY    = not na(time(timeframe.period, nySes,   sessTz))
+inAsia  = not na(time(timeframe.period, asiaSes, sessTz))
+
+sessOK = ((useLond and inLond) or (useNY and inNY)) and not (blockAsia and inAsia)
+
+// =============================================================================
+//  6. LTF CONFIRMATION  (fractal CHoCH + engulfing)
+// =============================================================================
+// Track LTF swings on chart TF to detect a CHoCH against the sweep
+var float ltfLastHi = na
+var float ltfLastLo = na
+
+if not na(ltfPH)
+    ltfLastHi := ltfPH
+if not na(ltfPL)
+    ltfLastLo := ltfPL
+
+// Long entry: CHoCH up = chart-TF close breaking the most recent confirmed LTF high
+ltfChochUp = poiMitigated and poiDir == 1 and not na(ltfLastHi) and close > ltfLastHi and close[1] <= ltfLastHi
+ltfChochDn = poiMitigated and poiDir == -1 and not na(ltfLastLo) and close < ltfLastLo and close[1] >= ltfLastLo
+
+// Engulfing candle moving away from zone
+prevBody = math.abs(close[1] - open[1])
+currBody = math.abs(close - open)
+bullEngulf = close > open and close[1] < open[1] and close >= open[1] and open <= close[1] and currBody >= prevBody * engBodyR
+bearEngulf = close < open and close[1] > open[1] and close <= open[1] and open >= close[1] and currBody >= prevBody * engBodyR
+
+longTrig  = poiActive and poiMitigated and sweepDone and poiDir == 1  and ltfChochUp and bullEngulf and sessOK
+shortTrig = poiActive and poiMitigated and sweepDone and poiDir == -1 and ltfChochDn and bearEngulf and sessOK
+
+// =============================================================================
+//  7. RISK MODEL
+// =============================================================================
+atr14 = ta.atr(14)
+
+// Long: SL = sweep extreme - ATR*buffer; risk = entry - SL; TP = entry + risk*RR
+// Short: mirrored
+var float entryPx = na
+var float stopPx  = na
+var float tpPx    = na
+var float bePx    = na
+var float partPx  = na
+var float riskR   = na
+var bool  beMoved = false
+var bool  partTaken = false
+
+inFlat = strategy.position_size == 0
+
+if longTrig and inFlat
+    entryPx := close
+    anchor  = na(sweepExtreme) ? low : math.min(low, sweepExtreme)
+    stopPx  := anchor - atr14 * slBufATR
+    riskR   := entryPx - stopPx
+    if riskR > 0
+        tpPx   := entryPx + riskR * rrTarget
+        bePx   := entryPx + riskR * beAtR
+        partPx := entryPx + riskR * partR
+        beMoved   := false
+        partTaken := false
+        strategy.entry("LONG", strategy.long)
+        if vSig
+            label.new(bar_index, low, "A+ LONG", style=label.style_label_up,
+                      color=color.new(color.green, 0), textcolor=color.white, size=size.small)
+
+if shortTrig and inFlat
+    entryPx := close
+    anchor  = na(sweepExtreme) ? high : math.max(high, sweepExtreme)
+    stopPx  := anchor + atr14 * slBufATR
+    riskR   := stopPx - entryPx
+    if riskR > 0
+        tpPx   := entryPx - riskR * rrTarget
+        bePx   := entryPx - riskR * beAtR
+        partPx := entryPx - riskR * partR
+        beMoved   := false
+        partTaken := false
+        strategy.entry("SHORT", strategy.short)
+        if vSig
+            label.new(bar_index, high, "A+ SHORT", style=label.style_label_down,
+                      color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+
+// =============================================================================
+//  8. ACTIVE TRADE MANAGEMENT
+// =============================================================================
+// Move SL -> BE once price has reached the BE trigger.
+// Take a partial at partR.
+// Trail the runner with chandelier exit.
+
+isLong  = strategy.position_size > 0
+isShort = strategy.position_size < 0
+
+// BE shift
+if isLong and not beMoved and not na(bePx) and high >= bePx
+    stopPx  := math.max(stopPx, entryPx)
+    beMoved := true
+if isShort and not beMoved and not na(bePx) and low <= bePx
+    stopPx  := math.min(stopPx, entryPx)
+    beMoved := true
+
+// Chandelier trail on runner (after partial taken or after BE move, whichever first)
+if trailOn and isLong and (beMoved or partTaken)
+    chandStop = ta.highest(chandLen) - ta.atr(chandLen) * chandMul
+    stopPx := math.max(stopPx, chandStop)
+if trailOn and isShort and (beMoved or partTaken)
+    chandStop = ta.lowest(chandLen) + ta.atr(chandLen) * chandMul
+    stopPx := math.min(stopPx, chandStop)
+
+// Partial exit at partR (one-shot)
+if isLong and not partTaken and not na(partPx)
+    strategy.exit("PART_L", from_entry="LONG", qty_percent=partPct, limit=partPx, stop=stopPx)
+    if high >= partPx
+        partTaken := true
+
+if isShort and not partTaken and not na(partPx)
+    strategy.exit("PART_S", from_entry="SHORT", qty_percent=partPct, limit=partPx, stop=stopPx)
+    if low <= partPx
+        partTaken := true
+
+// Final TP / SL on remaining size
+if isLong
+    strategy.exit("TP_L", from_entry="LONG", limit=tpPx, stop=stopPx)
+if isShort
+    strategy.exit("TP_S", from_entry="SHORT", limit=tpPx, stop=stopPx)
+
+// Reset state when flat
+if inFlat and not (longTrig or shortTrig)
+    entryPx   := na
+    stopPx    := na
+    tpPx      := na
+    bePx      := na
+    partPx    := na
+    riskR     := na
+    beMoved   := false
+    partTaken := false
+    // Allow new POI cycle once we're flat and the previous one is mitigated
+    if poiActive and poiMitigated
+        poiActive := false
+        poiDir    := 0
+        if not na(poiBoxRef)
+            box.set_right(poiBoxRef, bar_index)
+            poiBoxRef := na
+
+// =============================================================================
+//  9. VISUALS — CHoCH / BOS markers
+// =============================================================================
+plotshape(vMS and htfBosUp, title="HTF BOS Up", style=shape.triangleup,
+          location=location.belowbar, color=color.new(color.green, 0), size=size.tiny)
+plotshape(vMS and htfBosDn, title="HTF BOS Down", style=shape.triangledown,
+          location=location.abovebar, color=color.new(color.red, 0), size=size.tiny)
+
+// Plot active POI midline for clarity
+plot(poiActive ? (poiTop + poiBot) / 2 : na, "POI Mid",
+     color = poiDir == 1 ? color.new(color.green, 30) : color.new(color.red, 30),
+     style = plot.style_circles, linewidth=1)
+
+// Stop / target reference lines while in trade
+plot(strategy.position_size != 0 ? stopPx : na, "Active SL",
+     color=color.new(color.red, 0), style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size != 0 ? tpPx : na, "Active TP",
+     color=color.new(color.aqua, 0), style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size != 0 ? partPx : na, "Partial",
+     color=color.new(color.yellow, 0), style=plot.style_linebr, linewidth=1)
+
+// =============================================================================
+//  END
+// =============================================================================
