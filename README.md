@@ -105,29 +105,48 @@ This is research/educational code. Backtest results do **not** guarantee future 
 
 ## Backtest
 
-A Python port of the strategy is included for offline multi-instrument backtesting:
+A Python port + experiment harness lives under `backtest/`:
 
 - Engine: [`backtest/aplus_backtest.py`](backtest/aplus_backtest.py)
-- Latest results: [`backtest/RESULTS.md`](backtest/RESULTS.md)
+- Variant matrix + walk-forward driver: [`backtest/experiments.py`](backtest/experiments.py)
+- Full results: [`backtest/RESULTS.md`](backtest/RESULTS.md)
 
-Most recent run (1h chart / 4h HTF, 2-year window):
+### Variant matrix (full-window aggregate)
 
-| Symbol | Trades | Win % | Return % | PF |
+| Variant | Trades | Win % | Sum P&L $ | PF |
 |---|---:|---:|---:|---:|
-| EURUSD=X | 24 | 45.8 | +1.50 | 1.16 |
-| GBPUSD=X | 15 | 53.3 | +3.26 | 1.46 |
-| JPY=X    | 15 | 20.0 | -5.57 | 0.43 |
-| BTC-USD  | 15 | 33.3 | -4.72 | 0.47 |
-| ETH-USD  | 15 | 53.3 | +7.81 | 2.24 |
-| GC=F     | 12 | 41.7 | -3.29 | 0.52 |
-| **Aggregate** | **96** | **41.7** | — | **0.98** |
+| V0 baseline 3R full        | 96 | 41.7 | -101 | 0.98 |
+| **V1 fixed 2R (best)**     | 90 | 34.4 | **+201** | **1.03** |
+| V2 fixed 2R + BE           | 93 | 23.7 | -296 | 0.94 |
+| V3 partial 1R + TP 2R      | 93 | 49.5 | -204 | 0.96 |
+| V4 tight trail             | 96 | 44.8 |  +40 | 1.01 |
+| V5 baseline + regime EMA   | 72 | 43.1 | -369 | 0.90 |
 
-The mechanical port comes in roughly break-even. See `backtest/RESULTS.md` for the full distribution, exit-reason breakdown, and caveats.
+### Walk-forward (V6 — out of sample)
+
+70/30 train/test split per instrument, 27-config grid over `(htf_piv_l, ltf_piv_l, eng_body_ratio)`.
+
+| Metric | Value |
+|---|---|
+| OOS trades        | 32 |
+| OOS win rate      | 34.4 % |
+| OOS sum P&L       | **+$241** |
+| OOS profit factor | **1.13** |
+
+### Key findings
+
+1. The chandelier trail erodes value — V1 (no trail) outperforms V0.
+2. Engulfing body ratio of **0.75** beats 1.0 on every instrument in the WF grid.
+3. The simple HTF EMA regime filter **hurt** results in this window.
+4. Edge is concentrated in **ETH-USD** and **GBPUSD**; **BTC-USD, USDJPY, GC=F** lose across every variant.
+5. The discretionary "72% win rate" claim does not survive mechanization — best mechanical aggregate is 34% win / 1.03 PF.
+
+See [`backtest/RESULTS.md`](backtest/RESULTS.md) for the full per-instrument breakdown, walk-forward details, and recommendations.
 
 To reproduce:
 
 ```bash
 python -m venv .venv
-.venv/bin/pip install pandas numpy yfinance
-.venv/bin/python backtest/aplus_backtest.py
+.venv/bin/pip install pandas numpy yfinance tabulate
+.venv/bin/python backtest/experiments.py
 ```
