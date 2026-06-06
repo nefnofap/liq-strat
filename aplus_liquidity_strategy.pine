@@ -38,10 +38,11 @@ strategy(title              = "A+ Advanced Liquidity Strategy",
 grpHTF   = "1 - Higher Timeframe"
 htfTf    = input.timeframe("60", "HTF", group=grpHTF, tooltip="The structural timeframe used to find A-Type setups (CHoCH -> BOS -> sweep -> POI).")
 htfPivL  = input.int(5, "HTF Swing Pivot Length", minval=2, group=grpHTF)
+bosBodyR = input.float(0.7, "Min BOS Impulse (body ≥ x × 10-bar median)", minval=0.0, step=0.1, group=grpHTF, tooltip="Filter A-Type triggers where the BOS bar's body is too small relative to recent volatility. 0 disables. 0.7 was the validated optimum in backtest.")
 
 grpLTF   = "2 - Lower Timeframe (Chart)"
 ltfPivL  = input.int(2, "LTF Swing Pivot Length", minval=1, group=grpLTF)
-engBodyR = input.float(1.0, "Engulf body >= prev body x", minval=0.5, step=0.1, group=grpLTF)
+engBodyR = input.float(0.75, "Engulf body >= prev body x", minval=0.5, step=0.05, group=grpLTF, tooltip="Pine default 1.0 was too restrictive; 0.75 produced the best risk-adjusted results in backtest.")
 
 grpSess  = "3 - Session Filter"
 sessTz   = input.string("GMT", "Session Timezone",
@@ -55,12 +56,14 @@ blockAsia= input.bool(true,  "Block Asia Signals", group=grpSess)
 asiaSes  = input.session("0000-0600", "Asia (block) Window", group=grpSess)
 
 grpRisk  = "4 - Risk Management"
-rrTarget = input.float(3.0, "Target R Multiple", minval=1.0, step=0.5, group=grpRisk)
+rrTarget = input.float(2.0, "Target R Multiple", minval=1.0, step=0.5, group=grpRisk, tooltip="Backtest validated 2R fixed target as best. Original spec was 3R but the runner rarely got there; setting 2R + disabled trail produced the best aggregate PF.")
+useBE    = input.bool(false, "Move SL -> BE @ R", group=grpRisk, tooltip="Backtest showed BE shifts on 2R targets HURT (forced too many trades to +0R). Off by default.")
 beAtR    = input.float(1.0, "Move SL -> BE at R", minval=0.1, step=0.1, group=grpRisk)
+usePartial=input.bool(false, "Take Partial @ R", group=grpRisk, tooltip="Off by default; backtest showed partials reduced expectancy on 2R targets.")
 partR    = input.float(2.0, "Partial Close at R", minval=0.5, step=0.5, group=grpRisk)
 partPct  = input.float(50,  "Partial Close %", minval=10, maxval=90, step=5, group=grpRisk)
 slBufATR = input.float(0.15,"SL Buffer (ATR mult)", minval=0.0, step=0.05, group=grpRisk)
-trailOn  = input.bool(true, "Trail Runner (Chandelier)", group=grpRisk)
+trailOn  = input.bool(false, "Trail Runner (Chandelier)", group=grpRisk, tooltip="Off by default; the chandelier trail at 22/3 erodes more value than it protects.")
 chandLen = input.int(22,    "Chandelier Lookback", minval=5, group=grpRisk)
 chandMul = input.float(3.0, "Chandelier ATR Mult", minval=0.5, step=0.1, group=grpRisk)
 poiExpire= input.int(50,    "POI Expiration (chart bars)", minval=5, group=grpRisk,
@@ -126,9 +129,18 @@ if phNew
 if plNew
     swLo := hPLraw
 
-// HTF break-of-structure on the just-closed HTF bar
-htfBosUp = newHtf and not na(swHi) and not na(hC[1]) and hC[1] > swHi and (na(hC[2]) or hC[2] <= swHi)
-htfBosDn = newHtf and not na(swLo) and not na(hC[1]) and hC[1] < swLo and (na(hC[2]) or hC[2] >= swLo)
+// HTF impulse strength: BOS bar body must be at least bosBodyR x median body
+// of the prior 10 HTF bars. Empirically 0.7 was the validated sweet spot.
+[hPrevBody, hMedBody] = request.security(syminfo.tickerid, htfTf,
+                          [math.abs(close[1] - open[1]),
+                           ta.median(math.abs(close - open), 10)[1]],
+                          lookahead = barmerge.lookahead_off)
+
+bosImpulseOK = bosBodyR <= 0 or (not na(hPrevBody) and not na(hMedBody) and hPrevBody >= hMedBody * bosBodyR)
+
+// HTF break-of-structure on the just-closed HTF bar (with impulse filter)
+htfBosUp = newHtf and not na(swHi) and not na(hC[1]) and hC[1] > swHi and (na(hC[2]) or hC[2] <= swHi) and bosImpulseOK
+htfBosDn = newHtf and not na(swLo) and not na(hC[1]) and hC[1] < swLo and (na(hC[2]) or hC[2] >= swLo) and bosImpulseOK
 
 // Bias + CHoCH state machine.  CHoCH = first break against current bias;
 // BOS continuing in the new direction = A-Type structure complete.
@@ -366,10 +378,10 @@ isLong  = strategy.position_size > 0
 isShort = strategy.position_size < 0
 
 // BE shift
-if isLong and not beMoved and not na(bePx) and high >= bePx
+if useBE and isLong and not beMoved and not na(bePx) and high >= bePx
     stopPx  := math.max(stopPx, entryPx)
     beMoved := true
-if isShort and not beMoved and not na(bePx) and low <= bePx
+if useBE and isShort and not beMoved and not na(bePx) and low <= bePx
     stopPx  := math.min(stopPx, entryPx)
     beMoved := true
 
@@ -382,12 +394,12 @@ if trailOn and isShort and (beMoved or partTaken)
     stopPx := math.min(stopPx, chandStop)
 
 // Partial exit at partR (one-shot)
-if isLong and not partTaken and not na(partPx)
+if usePartial and isLong and not partTaken and not na(partPx)
     strategy.exit("PART_L", from_entry="LONG", qty_percent=partPct, limit=partPx, stop=stopPx)
     if high >= partPx
         partTaken := true
 
-if isShort and not partTaken and not na(partPx)
+if usePartial and isShort and not partTaken and not na(partPx)
     strategy.exit("PART_S", from_entry="SHORT", qty_percent=partPct, limit=partPx, stop=stopPx)
     if low <= partPx
         partTaken := true

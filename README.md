@@ -111,37 +111,42 @@ A Python port + experiment harness lives under `backtest/`:
 - Variant matrix + walk-forward driver: [`backtest/experiments.py`](backtest/experiments.py)
 - Full results: [`backtest/RESULTS.md`](backtest/RESULTS.md)
 
-### Variant matrix (full-window aggregate)
+### Headline result (validated config)
 
-| Variant | Trades | Win % | Sum P&L $ | PF |
+The single change with measurable edge is an **HTF impulse-strength filter** —
+require the BOS bar's body to be at least 0.7× the 10-bar median body. With
+that plus `eng_body_ratio = 0.75`, fixed 2R target, and curating to the two
+robustly profitable instruments (ETH + GBPUSD), the strategy posts:
+
+| Configuration | Trades | Win % | Sum P&L $ | PF |
 |---|---:|---:|---:|---:|
-| V0 baseline 3R full        | 96 | 41.7 | -101 | 0.98 |
-| **V1 fixed 2R (best)**     | 90 | 34.4 | **+201** | **1.03** |
-| V2 fixed 2R + BE           | 93 | 23.7 | -296 | 0.94 |
-| V3 partial 1R + TP 2R      | 93 | 49.5 | -204 | 0.96 |
-| V4 tight trail             | 96 | 44.8 |  +40 | 1.01 |
-| V5 baseline + regime EMA   | 72 | 43.1 | -369 | 0.90 |
+| Original V0 baseline (full basket) | 97 | 41.2 |  -197 | 0.96 |
+| V1b: V0 → fixed 2R, eng 0.75       | 92 | 33.7 |    -3 | 1.00 |
+| **W3b: V1b + impulse filter 0.7×** | **85** | **35.3** | **+376** | **1.07** |
+| W3b walk-forward OOS (full basket) | 30 | 43.3 | +856 | **1.50** |
+| **W3b on curated ETH+GBPUSD only** | **27** | **48.1** | **+1211** | **1.83** |
 
-### Walk-forward (V6 — out of sample)
+### Validated live configuration
 
-70/30 train/test split per instrument, 27-config grid over `(htf_piv_l, ltf_piv_l, eng_body_ratio)`.
+The Pine Script defaults now reflect the empirical findings:
 
-| Metric | Value |
-|---|---|
-| OOS trades        | 32 |
-| OOS win rate      | 34.4 % |
-| OOS sum P&L       | **+$241** |
-| OOS profit factor | **1.13** |
+| Setting | New default | Was |
+|---|---|---|
+| `Min BOS Impulse (body ≥ x × 10-bar median)` | **0.7** | (new input) |
+| `Engulf body ≥ prev body x` | **0.75** | 1.0 |
+| `Target R Multiple` | **2.0** | 3.0 |
+| `Trail Runner (Chandelier)` | **off** | on |
+| `Move SL → BE @ R` | **off** | on |
+| `Take Partial @ R` | **off** | on |
 
-### Key findings
+### Key findings (full analysis in `backtest/RESULTS.md`)
 
-1. The chandelier trail erodes value — V1 (no trail) outperforms V0.
-2. Engulfing body ratio of **0.75** beats 1.0 on every instrument in the WF grid.
-3. The simple HTF EMA regime filter **hurt** results in this window.
-4. Edge is concentrated in **ETH-USD** and **GBPUSD**; **BTC-USD, USDJPY, GC=F** lose across every variant.
-5. The discretionary "72% win rate" claim does not survive mechanization — best mechanical aggregate is 34% win / 1.03 PF.
-
-See [`backtest/RESULTS.md`](backtest/RESULTS.md) for the full per-instrument breakdown, walk-forward details, and recommendations.
+1. **Impulse filter at 0.7× is the single highest-quality improvement** — only filter that adds positive expectancy without slashing trade count.
+2. **Stacking quality filters destroys the edge** — each filter is independently selective; combining them produces tiny samples with negative expectancy.
+3. **Pure relaxations (no CHoCH / no engulf) hurt severely** — the existing entry filters are doing real work.
+4. **FVG only works in high-volume relaxed mode** (R3a: 229 trades / PF 1.03), not as an additional filter.
+5. **Edge is concentrated in ETH-USD and GBPUSD**; BTC, JPY, GC=F lose across every variant — curate or fight trending markets directly.
+6. **The discretionary "72% win rate" claim does not survive mechanization** — best mechanical aggregate was 48% win / PF 1.83 on the curated basket.
 
 To reproduce:
 

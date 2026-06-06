@@ -1,23 +1,24 @@
 """
-A+ Advanced Liquidity Strategy — Python backtest engine.
+A+ Advanced Liquidity Strategy — Python backtest engine (v2).
 
-Faithful (but conservative) port of the Pine v6 strategy. Single-bar fill rules:
+Faithful (but conservative) port of the Pine v6 strategy plus optional
+framework-grounded improvements:
 
-    Each bar (long-side; mirrored for shorts):
-        1. If low <= stop          -> exit at stop (full or partial remainder)
-        2. If not partTaken and high >= partPx -> partial fill at partPx
-        3. If high >= tpPx         -> exit remainder at tpPx
-        4. If not beMoved and high >= bePx -> move stop to entry
-        5. Update chandelier trail on the runner
+    - Fair Value Gap (FVG) confirmation on the LTF entry bar
+    - Multi-POI tracking (process several active POIs simultaneously)
+    - HTF impulse strength filter (require BOS bar to be impulsive)
+    - HTF structural regime filter (HH+HL vs LH+LL pattern)
+    - Adaptive TP targeting the next HTF swing (vs fixed RR)
+    - Time-based exit for stagnating trades
 
-`target_mode` controls what risk-management features are active:
+Single-bar fill rules (long-side; mirrored for shorts):
+    1. low <= stop                             -> exit at stop
+    2. not partTaken AND high >= partPx        -> partial fill at partPx
+    3. high >= tpPx                            -> exit remainder at tpPx
+    4. not beMoved AND high >= bePx            -> move stop to entry
+    5. update chandelier trail on the runner
 
-    "fixed"   -> SL + TP only (no partial, no BE, no trail)
-    "be"      -> SL + TP + BE shift @ be_at_r
-    "partial" -> SL + TP + partial @ part_r + BE shift
-    "full"    -> current behavior: BE + partial + chandelier trail
-
-`regime_filter` (HTF EMA gate) optionally blocks counter-trend signals.
+`target_mode`: "fixed" | "be" | "partial" | "full"
 """
 from __future__ import annotations
 
@@ -25,7 +26,8 @@ import dataclasses as dc
 import math
 import os
 import pickle
-from typing import Optional
+from collections import deque
+from typing import Optional, List
 
 import numpy as np
 import pandas as pd
@@ -60,12 +62,28 @@ class Params:
     block_asia: bool = True
     enforce_sessions: bool = True
 
-    # Risk model variant
+    # Risk-management variant
     target_mode: str = "full"   # "fixed" | "be" | "partial" | "full"
 
-    # HTF regime filter
+    # ---- v1 improvements (already present) ----
     regime_filter: bool = False
     regime_ema_len: int = 50
+
+    # ---- v2 improvements ----
+    require_fvg: bool = False                 # require LTF FVG within fvg_lookback bars
+    fvg_lookback: int = 5                     # how many bars back to scan for an FVG
+    min_bos_body_ratio: float = 0.0           # BOS bar body >= ratio * 10-bar median body
+    max_active_pois: int = 1                  # how many POIs may be tracked simultaneously
+    time_stop_bars: int = 0                   # close trade if no >time_stop_R progress in N bars (0 = off)
+    time_stop_R: float = 0.5                  # progress threshold in R units
+    adaptive_tp: bool = False                 # TP at next HTF swing (capped at adaptive_tp_max_R)
+    adaptive_tp_max_R: float = 6.0            # safety cap on adaptive TP
+    htf_structure_filter: bool = False        # bull regime needs HH+HL HTF pivot pattern
+
+    # ---- v2 relaxations (drop existing filters to expand signal count) ----
+    relax_choch:  bool = False                # don't require LTF CHoCH at entry
+    relax_engulf: bool = False                # don't require engulfing candle at entry
+    min_displacement_atr: float = 0.0         # require c[i] - sweep_extreme >= mult * ATR (longs)
 
 
 # =============================================================================
@@ -149,6 +167,11 @@ class HtfState:
     bearOBlo: float = float("nan")
     bullOBhi: float = float("nan")
     bullOBlo: float = float("nan")
+    # Last 2 confirmed pivots for structural regime
+    last_ph: float = float("nan")
+    prev_ph: float = float("nan")
+    last_pl: float = float("nan")
+    prev_pl: float = float("nan")
 
 
 @dc.dataclass
@@ -204,19 +227,28 @@ class Trade:
 # HTF signal builder
 # =============================================================================
 def build_htf_signals(htf: pd.DataFrame, params: Params):
+    """Walk HTF bars and emit a per-HTF-bar HtfState snapshot plus aBull/aBear
+    triggers and a per-bar median-body baseline used by the impulse filter."""
     ph, pl = pivots(htf["high"], htf["low"], params.htf_piv_l, params.htf_piv_l)
-    state = HtfState()
-    snapshots = {}
-    aBull_at = {}
-    aBear_at = {}
-
     o = htf["open"].values
     c = htf["close"].values
     h = htf["high"].values
     l = htf["low"].values
+    body = np.abs(c - o)
+    # 10-bar rolling median body for impulse strength baseline
+    body_med = pd.Series(body).rolling(10, min_periods=3).median().values
+
+    state = HtfState()
+    snapshots = {}
+    aBull_at = {}
+    aBear_at = {}
+    bos_bar_body = {}        # for the bar that triggered aBull/aBear
+    bos_bar_body_med = {}
+
     times = htf.index
 
     for i in range(len(htf)):
+        # OB based on previous CLOSED HTF bar
         if i >= 1:
             cO = o[i - 1]; cC = c[i - 1]; cHi = h[i - 1]; cLo = l[i - 1]
             if not math.isnan(cO) and not math.isnan(cC):
@@ -227,9 +259,14 @@ def build_htf_signals(htf: pd.DataFrame, params: Params):
                     state.bullOBhi = cHi
                     state.bullOBlo = cLo
 
+        # Confirmed pivots
         if not math.isnan(ph[i]):
+            state.prev_ph = state.last_ph
+            state.last_ph = ph[i]
             state.swHi = ph[i]
         if not math.isnan(pl[i]):
+            state.prev_pl = state.last_pl
+            state.last_pl = pl[i]
             state.swLo = pl[i]
 
         bosUp = False
@@ -268,8 +305,15 @@ def build_htf_signals(htf: pd.DataFrame, params: Params):
         snapshots[times[i]] = dc.replace(state)
         aBull_at[times[i]] = aBull
         aBear_at[times[i]] = aBear
+        # Body of the BOS bar (i-1) for impulse filter
+        if i >= 1:
+            bos_bar_body[times[i]] = body[i - 1]
+            bos_bar_body_med[times[i]] = body_med[i - 1] if i - 1 < len(body_med) else float("nan")
+        else:
+            bos_bar_body[times[i]] = float("nan")
+            bos_bar_body_med[times[i]] = float("nan")
 
-    return snapshots, aBull_at, aBear_at
+    return snapshots, aBull_at, aBear_at, bos_bar_body, bos_bar_body_med, ph, pl
 
 
 # =============================================================================
@@ -299,16 +343,22 @@ def run_backtest(symbol: str, df: pd.DataFrame, params: Params):
     if len(htf) < 30:
         return [], pd.Series([p.initial_equity], index=df.index[:1])
 
-    htf_snaps, aBull_at, aBear_at = build_htf_signals(htf, p)
+    htf_snaps, aBull_at, aBear_at, bos_body_at, bos_body_med_at, htf_ph, htf_pl = \
+        build_htf_signals(htf, p)
 
     htf_ema = ema(htf["close"], p.regime_ema_len) if p.regime_filter else None
     htf_close = htf["close"]
+    htf_high  = htf["high"].values
+    htf_low   = htf["low"].values
+
     htf_close_ts = htf.index + pd.Timedelta(p.htf_tf)
     htf_close_ns = htf_close_ts.astype("datetime64[ns, UTC]").asi8
 
     htf_snap_keys = list(htf.index)
     htf_aBull_arr = np.array([aBull_at[t] for t in htf_snap_keys], dtype=bool)
     htf_aBear_arr = np.array([aBear_at[t] for t in htf_snap_keys], dtype=bool)
+    htf_bos_body  = np.array([bos_body_at[t] for t in htf_snap_keys], dtype=float)
+    htf_bos_med   = np.array([bos_body_med_at[t] for t in htf_snap_keys], dtype=float)
 
     lph, lpl = pivots(df["high"], df["low"], p.ltf_piv_l, p.ltf_piv_l)
     atr14 = atr(df, 14).values
@@ -324,19 +374,20 @@ def run_backtest(symbol: str, df: pd.DataFrame, params: Params):
     ltf_ts_ns = idx.astype("datetime64[ns, UTC]").asi8
     ltf_hours = idx.hour.values
 
-    poi = POI()
+    pois: List[POI] = []
     pos = Position()
     ltf_last_hi = float("nan")
     ltf_last_lo = float("nan")
 
     equity = p.initial_equity
     equity_curve = np.empty(len(df))
-    trades = []
+    trades: List[Trade] = []
 
-    use_be     = p.target_mode in ("be", "partial", "full")
+    use_be      = p.target_mode in ("be", "partial", "full")
     use_partial = p.target_mode in ("partial", "full")
-    use_trail  = p.target_mode == "full"
+    use_trail   = p.target_mode == "full"
 
+    # ---- Helpers -----------------------------------------------------------
     def realize_exit(exit_price, exit_idx, reason, qty_close=None):
         nonlocal equity, pos
         if pos.direction == 0:
@@ -378,10 +429,14 @@ def run_backtest(symbol: str, df: pd.DataFrame, params: Params):
             entry_idx=bar_idx, entry_time=idx[bar_idx],
         )
 
+    def htf_idx_for_ltf_ns(ltf_ns):
+        j = int(np.searchsorted(htf_close_ns, ltf_ns, side="right")) - 1
+        return j
+
     def htf_regime_at(ltf_ns):
         if not p.regime_filter or htf_ema is None:
             return 0
-        j = int(np.searchsorted(htf_close_ns, ltf_ns, side="right")) - 1
+        j = htf_idx_for_ltf_ns(ltf_ns)
         if j < 0:
             return 0
         cval = htf_close.iloc[j]
@@ -394,36 +449,121 @@ def run_backtest(symbol: str, df: pd.DataFrame, params: Params):
             return -1
         return 0
 
+    def htf_structure_at(ltf_ns):
+        """Return +1 (bullish HH+HL), -1 (bearish LH+LL), 0 (mixed/unknown)."""
+        if not p.htf_structure_filter:
+            return 0
+        j = htf_idx_for_ltf_ns(ltf_ns)
+        if j < 0:
+            return 0
+        snap = htf_snaps[htf_snap_keys[j]]
+        hh = (not math.isnan(snap.last_ph) and not math.isnan(snap.prev_ph)
+              and snap.last_ph > snap.prev_ph)
+        hl = (not math.isnan(snap.last_pl) and not math.isnan(snap.prev_pl)
+              and snap.last_pl > snap.prev_pl)
+        lh = (not math.isnan(snap.last_ph) and not math.isnan(snap.prev_ph)
+              and snap.last_ph < snap.prev_ph)
+        ll = (not math.isnan(snap.last_pl) and not math.isnan(snap.prev_pl)
+              and snap.last_pl < snap.prev_pl)
+        if hh and hl:
+            return 1
+        if lh and ll:
+            return -1
+        return 0
+
+    def next_htf_swing_above(price, ltf_ns):
+        """For long: find next confirmed HTF pivot HIGH whose level > price.
+        Return level or NaN. Looks backwards through confirmed pivots; returns
+        the lowest pivot high above price (i.e., closest target)."""
+        j = htf_idx_for_ltf_ns(ltf_ns)
+        if j < 0:
+            return float("nan")
+        # Look across recent HTF pivots
+        candidates = []
+        for k in range(max(0, j - 50), j + 1):
+            if not math.isnan(htf_ph[k]) and htf_ph[k] > price:
+                candidates.append(htf_ph[k])
+        if not candidates:
+            return float("nan")
+        return min(candidates)
+
+    def next_htf_swing_below(price, ltf_ns):
+        j = htf_idx_for_ltf_ns(ltf_ns)
+        if j < 0:
+            return float("nan")
+        candidates = []
+        for k in range(max(0, j - 50), j + 1):
+            if not math.isnan(htf_pl[k]) and htf_pl[k] < price:
+                candidates.append(htf_pl[k])
+        if not candidates:
+            return float("nan")
+        return max(candidates)
+
+    # ---- Main loop ---------------------------------------------------------
     for i in range(len(df)):
         ltf_ns = ltf_ts_ns[i]
         prev_ns = ltf_ts_ns[i - 1] if i > 0 else (ltf_ns - 1)
 
+        # ---- Process new HTF triggers (arm POIs) ----
         mask = (htf_close_ns > prev_ns) & (htf_close_ns <= ltf_ns)
         if mask.any():
             for j in np.where(mask)[0]:
-                if htf_aBull_arr[j] and not pos.direction:
+                if htf_aBull_arr[j]:
                     snap = htf_snaps[htf_snap_keys[j]]
+                    # Impulse-strength filter
+                    if p.min_bos_body_ratio > 0:
+                        bod = htf_bos_body[j]
+                        med = htf_bos_med[j]
+                        if math.isnan(bod) or math.isnan(med) or bod < med * p.min_bos_body_ratio:
+                            continue
                     if not math.isnan(snap.bearOBhi) and not math.isnan(snap.bearOBlo):
-                        poi = POI(top=snap.bearOBhi, bot=snap.bearOBlo,
-                                  direction=1, born_idx=i, active=True)
-                if htf_aBear_arr[j] and not pos.direction:
+                        new_poi = POI(top=snap.bearOBhi, bot=snap.bearOBlo,
+                                      direction=1, born_idx=i, active=True)
+                        # Maintain at most max_active_pois (oldest first)
+                        # Replace existing same-direction POIs if the new one is closer
+                        if p.max_active_pois <= 1:
+                            pois = [new_poi]
+                        else:
+                            pois.append(new_poi)
+                            # Trim oldest if exceeded
+                            if len(pois) > p.max_active_pois:
+                                pois.pop(0)
+                if htf_aBear_arr[j]:
                     snap = htf_snaps[htf_snap_keys[j]]
+                    if p.min_bos_body_ratio > 0:
+                        bod = htf_bos_body[j]
+                        med = htf_bos_med[j]
+                        if math.isnan(bod) or math.isnan(med) or bod < med * p.min_bos_body_ratio:
+                            continue
                     if not math.isnan(snap.bullOBhi) and not math.isnan(snap.bullOBlo):
-                        poi = POI(top=snap.bullOBhi, bot=snap.bullOBlo,
-                                  direction=-1, born_idx=i, active=True)
+                        new_poi = POI(top=snap.bullOBhi, bot=snap.bullOBlo,
+                                      direction=-1, born_idx=i, active=True)
+                        if p.max_active_pois <= 1:
+                            pois = [new_poi]
+                        else:
+                            pois.append(new_poi)
+                            if len(pois) > p.max_active_pois:
+                                pois.pop(0)
 
+        # ---- Update LTF pivot memory ----
         if not math.isnan(lph[i]):
             ltf_last_hi = lph[i]
         if not math.isnan(lpl[i]):
             ltf_last_lo = lpl[i]
 
-        if poi.active and not poi.sweep_done:
+        # ---- Engineered liquidity capture for each active POI ----
+        for poi in pois:
+            if not poi.active or poi.sweep_done:
+                continue
             if poi.direction == 1 and not math.isnan(lpl[i]) and lpl[i] > poi.top:
                 poi.sweep_level = lpl[i]
-            if poi.direction == -1 and not math.isnan(lph[i]) and lph[i] < poi.bot:
+            elif poi.direction == -1 and not math.isnan(lph[i]) and lph[i] < poi.bot:
                 poi.sweep_level = lph[i]
 
-        if poi.active and not poi.mitigated:
+        # ---- POI mitigation + sweep ----
+        for poi in pois:
+            if not poi.active or poi.mitigated:
+                continue
             if poi.direction == 1:
                 if l[i] <= poi.top and l[i] >= poi.bot:
                     poi.mitigated = True
@@ -432,7 +572,7 @@ def run_backtest(symbol: str, df: pd.DataFrame, params: Params):
                         poi.sweep_done = True
                     elif math.isnan(poi.sweep_level):
                         poi.sweep_done = True
-            elif poi.direction == -1:
+            else:
                 if h[i] >= poi.bot and h[i] <= poi.top:
                     poi.mitigated = True
                     poi.sweep_extreme = h[i]
@@ -441,9 +581,11 @@ def run_backtest(symbol: str, df: pd.DataFrame, params: Params):
                     elif math.isnan(poi.sweep_level):
                         poi.sweep_done = True
 
-        if poi.active and not poi.mitigated and (i - poi.born_idx) > p.poi_expire_bars:
-            poi = POI()
+        # ---- Expire stale POIs ----
+        pois = [poi for poi in pois
+                if not (poi.active and not poi.mitigated and (i - poi.born_idx) > p.poi_expire_bars)]
 
+        # ---- Manage existing position FIRST ----
         if pos.direction != 0:
             d = pos.direction
             if d == 1 and l[i] <= pos.stop:
@@ -480,10 +622,23 @@ def run_backtest(symbol: str, df: pd.DataFrame, params: Params):
                         else:
                             chand = low_n[i] + atr_n[i] * p.chand_mul
                             pos.stop = min(pos.stop, chand)
+                # Time-based exit
+                if (p.time_stop_bars > 0 and pos.direction != 0
+                        and (i - pos.entry_idx) >= p.time_stop_bars):
+                    if d == 1:
+                        progress_R = (c[i] - pos.entry) / pos.risk_per_unit
+                    else:
+                        progress_R = (pos.entry - c[i]) / pos.risk_per_unit
+                    if progress_R < p.time_stop_R:
+                        realize_exit(c[i], i, "TIME")
 
-        if pos.direction == 0 and poi.active and poi.mitigated and poi.sweep_done:
-            if in_session(int(ltf_hours[i]), p) and i >= 1:
+        # ---- Entry checks (only when flat) ----
+        if pos.direction == 0 and pois:
+            # Find a POI ready to fire
+            ready = [poi for poi in pois if poi.active and poi.mitigated and poi.sweep_done]
+            if ready and in_session(int(ltf_hours[i]), p) and i >= 2:
                 regime = htf_regime_at(ltf_ns) if p.regime_filter else 0
+                struct = htf_structure_at(ltf_ns) if p.htf_structure_filter else 0
 
                 prev_body = abs(c[i - 1] - o[i - 1])
                 curr_body = abs(c[i] - o[i])
@@ -493,41 +648,99 @@ def run_backtest(symbol: str, df: pd.DataFrame, params: Params):
                 bear_engulf = (c[i] < o[i] and c[i - 1] > o[i - 1]
                                and c[i] <= o[i - 1] and o[i] >= c[i - 1]
                                and curr_body >= prev_body * p.eng_body_ratio)
-                chochUp = (poi.direction == 1 and not math.isnan(ltf_last_hi)
+                # FVG detection over a lookback window: bullish FVG at any bar k
+                # within {i - fvg_lookback .. i} where l[k] > h[k-2].
+                fvg_up = False
+                fvg_dn = False
+                if p.require_fvg:
+                    lo = max(2, i - p.fvg_lookback)
+                    for k in range(lo, i + 1):
+                        if l[k] > h[k - 2]:
+                            fvg_up = True
+                        if h[k] < l[k - 2]:
+                            fvg_dn = True
+                        if fvg_up and fvg_dn:
+                            break
+                chochUp = (not math.isnan(ltf_last_hi)
                            and c[i] > ltf_last_hi and c[i - 1] <= ltf_last_hi)
-                chochDn = (poi.direction == -1 and not math.isnan(ltf_last_lo)
+                chochDn = (not math.isnan(ltf_last_lo)
                            and c[i] < ltf_last_lo and c[i - 1] >= ltf_last_lo)
 
-                long_ok  = poi.direction ==  1 and chochUp and bull_engulf
-                short_ok = poi.direction == -1 and chochDn and bear_engulf
-                if p.regime_filter:
-                    if long_ok and regime != 1:
-                        long_ok = False
-                    if short_ok and regime != -1:
-                        short_ok = False
+                # Try the most recently-armed (and ready) POI first
+                ready_sorted = sorted(ready, key=lambda x: -x.born_idx)
+                for poi in ready_sorted:
+                    # Trigger conditions, with relaxation flags
+                    trig_long  = True
+                    trig_short = True
+                    if not p.relax_choch:
+                        trig_long  = trig_long  and chochUp
+                        trig_short = trig_short and chochDn
+                    if not p.relax_engulf:
+                        trig_long  = trig_long  and bull_engulf
+                        trig_short = trig_short and bear_engulf
+                    long_ok  = poi.direction ==  1 and trig_long
+                    short_ok = poi.direction == -1 and trig_short
+                    if p.regime_filter:
+                        if long_ok and regime != 1:  long_ok = False
+                        if short_ok and regime != -1: short_ok = False
+                    if p.htf_structure_filter:
+                        if long_ok and struct != 1:  long_ok = False
+                        if short_ok and struct != -1: short_ok = False
+                    if p.require_fvg:
+                        if long_ok and not fvg_up:  long_ok = False
+                        if short_ok and not fvg_dn: short_ok = False
+                    if p.min_displacement_atr > 0 and not math.isnan(atr14[i]):
+                        atr_v = atr14[i]
+                        if long_ok and not math.isnan(poi.sweep_extreme):
+                            if (c[i] - poi.sweep_extreme) < p.min_displacement_atr * atr_v:
+                                long_ok = False
+                        if short_ok and not math.isnan(poi.sweep_extreme):
+                            if (poi.sweep_extreme - c[i]) < p.min_displacement_atr * atr_v:
+                                short_ok = False
 
-                if long_ok:
-                    anchor = min(l[i], poi.sweep_extreme) if not math.isnan(poi.sweep_extreme) else l[i]
-                    atr_v = atr14[i] if not math.isnan(atr14[i]) else 0.0
-                    stop_px = anchor - atr_v * p.sl_buf_atr
-                    risk = c[i] - stop_px
-                    if risk > 0:
-                        tp_px = c[i] + risk * p.rr_target
-                        be_px = c[i] + risk * p.be_at_r
-                        part_px = c[i] + risk * p.part_r
-                        open_position(1, c[i], stop_px, tp_px, be_px, part_px, i)
-                        poi = POI()
-                elif short_ok:
-                    anchor = max(h[i], poi.sweep_extreme) if not math.isnan(poi.sweep_extreme) else h[i]
-                    atr_v = atr14[i] if not math.isnan(atr14[i]) else 0.0
-                    stop_px = anchor + atr_v * p.sl_buf_atr
-                    risk = stop_px - c[i]
-                    if risk > 0:
-                        tp_px = c[i] - risk * p.rr_target
-                        be_px = c[i] - risk * p.be_at_r
-                        part_px = c[i] - risk * p.part_r
-                        open_position(-1, c[i], stop_px, tp_px, be_px, part_px, i)
-                        poi = POI()
+                    if long_ok:
+                        anchor = min(l[i], poi.sweep_extreme) if not math.isnan(poi.sweep_extreme) else l[i]
+                        atr_v = atr14[i] if not math.isnan(atr14[i]) else 0.0
+                        stop_px = anchor - atr_v * p.sl_buf_atr
+                        risk = c[i] - stop_px
+                        if risk > 0:
+                            if p.adaptive_tp:
+                                next_swing = next_htf_swing_above(c[i], ltf_ns)
+                                if not math.isnan(next_swing):
+                                    tp_R = (next_swing - c[i]) / risk
+                                    tp_R = min(max(tp_R, 1.0), p.adaptive_tp_max_R)
+                                    tp_px = c[i] + risk * tp_R
+                                else:
+                                    tp_px = c[i] + risk * p.rr_target
+                            else:
+                                tp_px = c[i] + risk * p.rr_target
+                            be_px = c[i] + risk * p.be_at_r
+                            part_px = c[i] + risk * p.part_r
+                            open_position(1, c[i], stop_px, tp_px, be_px, part_px, i)
+                            # remove this POI from active list
+                            pois = [x for x in pois if x is not poi]
+                            break
+                    elif short_ok:
+                        anchor = max(h[i], poi.sweep_extreme) if not math.isnan(poi.sweep_extreme) else h[i]
+                        atr_v = atr14[i] if not math.isnan(atr14[i]) else 0.0
+                        stop_px = anchor + atr_v * p.sl_buf_atr
+                        risk = stop_px - c[i]
+                        if risk > 0:
+                            if p.adaptive_tp:
+                                next_swing = next_htf_swing_below(c[i], ltf_ns)
+                                if not math.isnan(next_swing):
+                                    tp_R = (c[i] - next_swing) / risk
+                                    tp_R = min(max(tp_R, 1.0), p.adaptive_tp_max_R)
+                                    tp_px = c[i] - risk * tp_R
+                                else:
+                                    tp_px = c[i] - risk * p.rr_target
+                            else:
+                                tp_px = c[i] - risk * p.rr_target
+                            be_px = c[i] - risk * p.be_at_r
+                            part_px = c[i] - risk * p.part_r
+                            open_position(-1, c[i], stop_px, tp_px, be_px, part_px, i)
+                            pois = [x for x in pois if x is not poi]
+                            break
 
         equity_curve[i] = equity + (pos.realized_pnl_total if pos.direction != 0 else 0)
 
